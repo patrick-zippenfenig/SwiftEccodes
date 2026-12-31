@@ -260,7 +260,7 @@ public final class GribMessage {
     /// Iterate over grid cells, returning NaN for missing values.
     public func iterateCoordinatesAndValues() throws -> AnyIterator<(latitude: Double, longitude: Double, value: Double)> {
         // ecCodes unpacks the values when it creates the iterator.
-        let previous = try setMissingValueToNaNIfNeeded()
+        let previous = getLong(attribute: "bitmapPresent") == 1 ? try setMissingValueToNaN() : nil
         var error: Int32 = 0
         let iterator = codes_grib_iterator_new(h, 0, &error).map(CoordinateIterator.init)
         try restoreMissingValue(previous)
@@ -312,8 +312,7 @@ public final class GribMessage {
     }
 
     /// Restore the returned sentinel before checking the ecCodes decode status.
-    private func setMissingValueToNaNIfNeeded() throws -> Double? {
-        guard getLong(attribute: "bitmapPresent") == 1 else { return nil }
+    private func setMissingValueToNaN() throws -> Double {
         var previous = 0.0
         guard codes_get_double(h, "missingValue", &previous) == CODES_SUCCESS,
               codes_set_double(h, "missingValue", .nan) == CODES_SUCCESS else {
@@ -329,10 +328,84 @@ public final class GribMessage {
         }
     }
 
+    private func prepareValues(count: Int) throws -> (bitmap: PackedBitmap?, previous: Double?) {
+        guard getLong(attribute: "bitmapPresent") == 1 else { return (nil, nil) }
+        if let bitmap = try packedBitmap(count: count) {
+            return (bitmap, nil)
+        }
+        return (nil, try setMissingValueToNaN())
+    }
+
+    /// Templates 5.0 (simple) and 5.42 (CCSDS) encode the present cells in
+    /// grid order. Leave other packing schemes and inherited bitmaps to ecCodes.
+    private func packedBitmap(count: Int) throws -> PackedBitmap? {
+        guard getLong(attribute: "bitMapIndicator") == 0,
+              getLong(attribute: "edition") == 2,
+              let template = getLong(attribute: "dataRepresentationTemplateNumber"),
+              template == 0 || template == 42,
+              let offset = getLong(attribute: "offsetSection6"),
+              let length = getLong(attribute: "section6Length"),
+              length == 6 + (count + 7) / 8 else { return nil }
+        let codedCount = try getSize(of: "codedValues")
+        guard codedCount >= 0, codedCount <= count else { throw EccodesError.cannotGetData }
+        // An all-missing field may have no coded payload at all.
+        guard codedCount > 0 else { return nil }
+        return PackedBitmap(offset: offset, length: length, codedCount: codedCount)
+    }
+
+    private struct PackedBitmap {
+        let offset: Int
+        let length: Int
+        let codedCount: Int
+
+        func expand<T: BinaryFloatingPoint>(_ buffer: UnsafeMutableBufferPointer<T>, handle: OpaquePointer) throws {
+            var message: UnsafeRawPointer?
+            var size = 0
+            guard codes_get_message(handle, &message, &size) == CODES_SUCCESS,
+                  let message, let values = buffer.baseAddress,
+                  offset >= 0, offset <= size, length <= size - offset else {
+                throw EccodesError.cannotGetData
+            }
+            // Section 6 starts with a four-byte length, section number and indicator.
+            let section = message.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
+            guard section[4] == 6, section[5] == 0 else { throw EccodesError.cannotGetData }
+            let bits = section.advanced(by: 6)
+            // Expand backwards in place. The compact source always precedes or
+            // overlaps its destination, so each byte can move up to eight cells.
+            var source = codedCount
+            var end = buffer.count
+            while end > 0 {
+                let start = (end - 1) & ~7
+                let mask = bits[start / 8]
+                if mask == 0 {
+                    values.advanced(by: start).initialize(repeating: .nan, count: end - start)
+                } else if mask == 0xff && end - start == 8 {
+                    guard source >= 8 else { throw EccodesError.cannotGetData }
+                    source -= 8
+                    values.advanced(by: start).update(from: values.advanced(by: source), count: 8)
+                } else {
+                    // The first grid point is the high bit. Ignore final padding.
+                    for i in stride(from: end - 1, through: start, by: -1) {
+                        if mask & (0x80 >> (i - start)) == 0 {
+                            values[i] = .nan
+                        } else {
+                            guard source > 0 else { throw EccodesError.cannotGetData }
+                            source -= 1
+                            values[i] = values[source]
+                        }
+                    }
+                }
+                end = start
+            }
+            guard source == 0 else { throw EccodesError.cannotGetData }
+        }
+    }
+
     private func decodeFloat(_ buffer: UnsafeMutableBufferPointer<Float>) throws {
-        var count = buffer.count
-        let previous = try setMissingValueToNaNIfNeeded()
-        let status = swift_eccodes_get_float_values(h, buffer.baseAddress, &count)
+        let (bitmap, previous) = try prepareValues(count: buffer.count)
+        let expected = bitmap?.codedCount ?? buffer.count
+        var count = expected
+        let status = swift_eccodes_get_float_values(h, bitmap == nil ? "values" : "codedValues", buffer.baseAddress, &count)
         try restoreMissingValue(previous)
         // Some packing formats, including JPEG 2000, only implement Double.
         if status == CODES_NOT_IMPLEMENTED {
@@ -341,9 +414,10 @@ public final class GribMessage {
             for i in doubles.indices {
                 buffer[i] = Float(doubles[i])
             }
-        } else if status != CODES_SUCCESS || count != buffer.count {
-            throw EccodesError.cannotGetData
+            return
         }
+        guard status == CODES_SUCCESS, count == expected else { throw EccodesError.cannotGetData }
+        try bitmap?.expand(buffer, handle: h)
     }
 
     /// Decode grid values in double precision, with NaN for bitmap-masked cells.
@@ -351,13 +425,13 @@ public final class GribMessage {
         let count = try getSize(of: "values")
         guard count > 0 else { return [] }
         return try [Double](unsafeUninitializedCapacity: count) { buffer, initialized in
-            var size = count
-            let previous = try setMissingValueToNaNIfNeeded()
-            let status = codes_get_double_array(h, "values", buffer.baseAddress, &size)
+            let (bitmap, previous) = try prepareValues(count: count)
+            let expected = bitmap?.codedCount ?? count
+            var size = expected
+            let status = codes_get_double_array(h, bitmap == nil ? "values" : "codedValues", buffer.baseAddress, &size)
             try restoreMissingValue(previous)
-            guard status == CODES_SUCCESS, size == count else {
-                throw EccodesError.cannotGetData
-            }
+            guard status == CODES_SUCCESS, size == expected else { throw EccodesError.cannotGetData }
+            try bitmap?.expand(buffer, handle: h)
             initialized = count
         }
     }

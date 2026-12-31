@@ -23,6 +23,37 @@ struct FloatDecodingTests {
         #expect(message.get(attribute: "missingValue") == sentinel)
     }
 
+    @Test func packedBitmapRuns() throws {
+        // One hole before a full byte forces an overlapping move. An empty
+        // byte and a partial final byte exercise both fill and padding.
+        let message = try firstMessage("bitmap_runs.grib")
+        let expected: [Double] = [
+            1, 2, .nan, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+            .nan, .nan, .nan, .nan, .nan, .nan, .nan, .nan, 25, .nan, 27, 28, .nan, 30
+        ]
+        var values = [Float](repeating: 42, count: expected.count)
+        try message.loadFloat(into: &values)
+        #expect(values.elementsEqual(expected) { $0 == Float($1) || ($0.isNaN && $1.isNaN) })
+        let doubles = try message.getDouble()
+        #expect(doubles.elementsEqual(expected) { $0 == $1 || ($0.isNaN && $1.isNaN) })
+    }
+
+    @Test(arguments: [UInt8(0xff), UInt8(0)])
+    func inconsistentBitmap(_ mask: UInt8) throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("simple_bitmap.grib")
+        var data = try Data(contentsOf: file)
+        let message = try firstMessage("simple_bitmap.grib")
+        let offset = try #require(message.getLong(attribute: "offsetSection6"))
+        data[offset + 6] = mask
+        try data.withUnsafeBytes { bytes in
+            let messages = try SwiftEccodes.getMessages(memory: bytes, multiSupport: false)
+            let malformed = try #require(messages.first)
+            #expect(throws: EccodesError.self) { try malformed.getFloat() }
+            #expect(throws: EccodesError.self) { try malformed.getDouble() }
+        }
+    }
+
     @Test func coordinateIteratorUsesNaNWithoutChangingSentinel() throws {
         let message = try firstMessage("soil_moisture_with_nans.grib")
         let sentinel = message.get(attribute: "missingValue")
