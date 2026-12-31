@@ -1,36 +1,27 @@
-name: Release
+name: Release Please
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
-# Make sure to add .releaserc and select the right branch
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: release-please
+  cancel-in-progress: false
 
 jobs:
-  release:
-    name: Release
+  release-please:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: release
-    permissions:
-      contents: write
-      issues: write
-      pull-requests: write
-      id-token: write
-      packages: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         with:
-          fetch-depth: 0
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-      - name: Install semantic-release
-        run: |
-          npm install --no-save semantic-release conventional-changelog-conventionalcommits
-      - name: Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_ACTOR: ${{ github.actor }}
-        run: |
-          npx semantic-release
+          target-branch: main
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
