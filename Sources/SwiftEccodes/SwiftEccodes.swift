@@ -257,105 +257,111 @@ public final class GribMessage {
         self.h = h
     }
     
-    /// Iterate over all grid-cells and return coordinate and value
+    /// Iterate over grid cells, returning NaN for missing values.
     public func iterateCoordinatesAndValues() throws -> AnyIterator<(latitude: Double, longitude: Double, value: Double)> {
+        // ecCodes unpacks the values when it creates the iterator.
+        let previous = try setMissingValueToNaNIfNeeded()
         var error: Int32 = 0
-        let iterator = codes_grib_iterator_new(h, 0, &error)
-        guard error == CODES_SUCCESS else {
-            fatalError("codes_grib_iterator_new failed")
+        let iterator = codes_grib_iterator_new(h, 0, &error).map(CoordinateIterator.init)
+        try restoreMissingValue(previous)
+        guard error == CODES_SUCCESS, let iterator else {
+            throw EccodesError.cannotGetData
         }
-        let bitmap = try getBitmap()
-        var lat: Double = .nan
-        var lon: Double = .nan
-        var value: Double = .nan
-        var i = 0
-        return AnyIterator {
-            guard (codes_grib_iterator_next(iterator, &lat, &lon, &value) != 0) else {
-                codes_grib_iterator_delete(iterator)
-                return nil
-            }
-            if let bitmap = bitmap, bitmap[i] == 0 {
-                value = .nan
-            }
-            i += 1
-            return (lat,lon,value)
+        return AnyIterator(iterator)
+    }
+
+    private final class CoordinateIterator: IteratorProtocol {
+        private let iterator: OpaquePointer
+
+        init(_ iterator: OpaquePointer) {
+            self.iterator = iterator
+        }
+
+        deinit {
+            codes_grib_iterator_delete(iterator)
+        }
+
+        func next() -> (latitude: Double, longitude: Double, value: Double)? {
+            var lat = 0.0, lon = 0.0, value = 0.0
+            guard codes_grib_iterator_next(iterator, &lat, &lon, &value) != 0 else { return nil }
+            return (lat, lon, value)
         }
     }
-    
-    /// Load Bitmap into an existing array. If the bitmap value is 0. NaN should be assumed for this location
-    public func loadBitmap(into: inout [Int]) throws -> Bool {
-        guard let bitmapPresent = getLong(attribute: "bitmapPresent"), bitmapPresent == 1 else {
-            return false
-        }
-        var size = try getSize(of: "bitmap")
-        // shrink if required
-        let _ = into.dropLast(max(0, into.count - size))
-        // grow if required
-        for _ in 0..<size-into.count {
-            into.append(0)
-        }
-        try into.withUnsafeMutableBufferPointer { buffer in
-            guard codes_get_long_array(h, "bitmap", buffer.baseAddress, &size) == 0 else {
-                throw EccodesError.cannotGetData
-            }
-        }
-        return true
+
+    /// Decode grid values in single precision, with NaN for bitmap-masked cells.
+    public func getFloat() throws -> [Float] {
+        var values = [Float]()
+        try loadFloat(into: &values)
+        return values
     }
-    
-    /// Load values into an existing double array. NaN are  not checked from the bitmap
-    public func loadDoubleNotNaNChecked(into: inout [Double]) throws {
-        var size = try getSize(of: "values")
-        
-        // shrink if required
-        let _ = into.dropLast(max(0, into.count - size))
-        // grow if required
-        for _ in 0..<size-into.count {
-            into.append(0)
-        }
-        try into.withUnsafeMutableBufferPointer { buffer in
-            guard codes_get_double_array(h, "values", buffer.baseAddress, &size) == 0 else {
-                throw EccodesError.cannotGetData
+
+    /// Reuse an existing grid when its size matches. Otherwise replace it without
+    /// zero-filling a buffer that ecCodes will overwrite in full.
+    public func loadFloat(into values: inout [Float]) throws {
+        let count = try getSize(of: "values")
+        if count == 0 {
+            values.removeAll(keepingCapacity: true)
+        } else if values.count == count {
+            try values.withUnsafeMutableBufferPointer { try decodeFloat($0) }
+        } else {
+            values = try [Float](unsafeUninitializedCapacity: count) { buffer, initialized in
+                try decodeFloat(buffer)
+                initialized = count
             }
         }
     }
-    
-    /// Read data as `Double` array
+
+    /// Restore the returned sentinel before checking the ecCodes decode status.
+    private func setMissingValueToNaNIfNeeded() throws -> Double? {
+        guard getLong(attribute: "bitmapPresent") == 1 else { return nil }
+        var previous = 0.0
+        guard codes_get_double(h, "missingValue", &previous) == CODES_SUCCESS,
+              codes_set_double(h, "missingValue", .nan) == CODES_SUCCESS else {
+            throw EccodesError.cannotGetData
+        }
+        return previous
+    }
+
+    private func restoreMissingValue(_ previous: Double?) throws {
+        guard let previous else { return }
+        guard codes_set_double(h, "missingValue", previous) == CODES_SUCCESS else {
+            throw EccodesError.cannotGetData
+        }
+    }
+
+    private func decodeFloat(_ buffer: UnsafeMutableBufferPointer<Float>) throws {
+        var count = buffer.count
+        let previous = try setMissingValueToNaNIfNeeded()
+        let status = swift_eccodes_get_float_values(h, buffer.baseAddress, &count)
+        try restoreMissingValue(previous)
+        // Some packing formats, including JPEG 2000, only implement Double.
+        if status == CODES_NOT_IMPLEMENTED {
+            let doubles = try getDouble()
+            guard doubles.count == buffer.count else { throw EccodesError.cannotGetData }
+            for i in doubles.indices {
+                buffer[i] = Float(doubles[i])
+            }
+        } else if status != CODES_SUCCESS || count != buffer.count {
+            throw EccodesError.cannotGetData
+        }
+    }
+
+    /// Decode grid values in double precision, with NaN for bitmap-masked cells.
     public func getDouble() throws -> [Double] {
-        var size = try getSize(of: "values")
-        
-        var data = try [Double](unsafeUninitializedCapacity: size) { buffer, initializedCount in
-            guard codes_get_double_array(h, "values", buffer.baseAddress, &size) == 0 else {
+        let count = try getSize(of: "values")
+        guard count > 0 else { return [] }
+        return try [Double](unsafeUninitializedCapacity: count) { buffer, initialized in
+            var size = count
+            let previous = try setMissingValueToNaNIfNeeded()
+            let status = codes_get_double_array(h, "values", buffer.baseAddress, &size)
+            try restoreMissingValue(previous)
+            guard status == CODES_SUCCESS, size == count else {
                 throw EccodesError.cannotGetData
             }
-            initializedCount += size
-        }
-        
-        /// Filter NaNs
-        guard let bitmap = try getBitmap() else {
-            return data
-        }
-        for i in data.indices {
-            if bitmap[i] == 0 {
-                data[i] = .nan
-            }
-        }
-        return data
-    }
-    
-    /// Get bitmap for information if a value is set
-    public func getBitmap() throws -> [Int]? {
-        guard let bitmapPresent = getLong(attribute: "bitmapPresent"), bitmapPresent == 1 else {
-            return nil
-        }
-        var size = try getSize(of: "bitmap")
-        return try [Int](unsafeUninitializedCapacity: size) { buffer, initializedCount in
-            guard codes_get_long_array(h, "bitmap", buffer.baseAddress, &size) == 0 else {
-                throw EccodesError.cannotGetData
-            }
-            initializedCount += size
+            initialized = count
         }
     }
-    
+
     /// Read data as `Int` array
     public func getLong() throws -> [Int] {
         var size = try getSize(of: "values")

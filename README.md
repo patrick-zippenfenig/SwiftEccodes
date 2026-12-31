@@ -35,6 +35,18 @@ for message in messages {
 }
 ```
 
+For single-precision grids, use `try message.getFloat()` or reuse a buffer across messages of the same size.
+
+```swift
+var values = [Float]()
+for message in messages {
+    try message.loadFloat(into: &values)
+    print(values.prefix(10))
+}
+```
+
+Both methods return `Float.nan` for cells marked missing by the bitmap. They decode directly to Float when supported by the installed ecCodes library and packing format. Otherwise they convert from Double. Single-precision unpacking can round differently from converting a Double result.
+
 Or read directly from memory:
 
 ```swift
