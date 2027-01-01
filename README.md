@@ -47,7 +47,15 @@ for message in messages {
 
 Both methods return `Float.nan` for cells marked missing by the bitmap. They decode directly to Float when supported by the installed ecCodes library and packing format. Otherwise they convert from Double. Single-precision unpacking can round differently from converting a Double result.
 
-Or read directly from memory:
+For one complete single-field GRIB message, use `getMessage(memory:)`. It borrows the input bytes and bypasses the shared multi-field reader. Keep the message and its iterators inside `withUnsafeBytes`. Decoded arrays can outlive the input. Concurrent calls assume ecCodes was built with `-DENABLE_ECCODES_THREADS=ON`.
+
+```swift
+let values = try data.withUnsafeBytes { bytes in
+    try SwiftEccodes.getMessage(memory: bytes).getFloat()
+}
+```
+
+Use the following API for concatenated messages, multi-field GRIB2, or GRIB1 with extended lengths:
 
 ```swift
 import SwiftEccodes

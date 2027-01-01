@@ -6,6 +6,8 @@ public enum EccodesError: Error {
     case cannotOpenFile(filename: String)
     case cannotGetData
     case invalidGribFileTrailingMessage7777IsMissing
+    case expectedSingleField
+    case newFromMessageFailed
     case newFromMultiMessageFailed(error: Int32)
     case newFromFileFailed(error: Int32)
 }
@@ -56,6 +58,58 @@ public struct SwiftEccodes {
         return messages
     }
     
+    /// Read one complete, single-field GRIB message without copying its input.
+    /// Concurrent calls assume ecCodes was built with ENABLE_ECCODES_THREADS=ON.
+    /// Keep the bytes alive and unchanged until the returned message is released.
+    /// Use getMessages(memory:multiSupport:) for streams or multi-field GRIB2.
+    public static func getMessage(memory: UnsafeRawBufferPointer) throws -> GribMessage {
+        guard let base = memory.baseAddress, memory.count >= 20,
+              memory.loadUnaligned(as: UInt32.self).bigEndian == 0x47524942 else {
+            throw EccodesError.expectedSingleField
+        }
+        guard memory.loadUnaligned(fromByteOffset: memory.count - 4, as: UInt32.self).bigEndian == 0x37373737 else {
+            throw EccodesError.invalidGribFileTrailingMessage7777IsMissing
+        }
+        switch memory[7] {
+        case 1:
+            // Standard GRIB1 stores its length in three octets before the edition.
+            let length = memory.loadUnaligned(fromByteOffset: 4, as: UInt32.self).bigEndian >> 8
+            guard length == memory.count else { throw EccodesError.expectedSingleField }
+        case 2:
+            try validateSingleField(memory)
+        default:
+            throw EccodesError.expectedSingleField
+        }
+
+        // This constructor neither toggles multi-field mode nor consumes pending
+        // fields from the default context's shared memory reader.
+        guard let handle = codes_handle_new_from_message(nil, base, memory.count) else {
+            throw EccodesError.newFromMessageFailed
+        }
+        return try GribMessage(h: handle)
+    }
+
+    /// Skip payloads by length. A single GRIB2 field has sections 1–7 in order,
+    /// with optional local-use section 2, followed immediately by the trailer.
+    private static func validateSingleField(_ memory: UnsafeRawBufferPointer) throws {
+        guard memory.loadUnaligned(fromByteOffset: 8, as: UInt64.self).bigEndian == memory.count else {
+            throw EccodesError.expectedSingleField
+        }
+        let end = memory.count - 4
+        var offset = 16
+        for section in UInt8(1)...7 {
+            guard end - offset >= 5 else { throw EccodesError.expectedSingleField }
+            let number = memory[offset + 4]
+            if section == 2 && number == 3 { continue }
+            let length = Int(memory.loadUnaligned(fromByteOffset: offset, as: UInt32.self).bigEndian)
+            guard number == section, length >= 5, length <= end - offset else {
+                throw EccodesError.expectedSingleField
+            }
+            offset += length
+        }
+        guard offset == end else { throw EccodesError.expectedSingleField }
+    }
+
     /// Read all messages from memory. Memory must not be freed until all messages have been consumed.
     /// The message will be copied as soon as a modification is needed. In practice, memory copy is very likely.
     public static func getMessages(memory: UnsafeRawBufferPointer, multiSupport: Bool) throws -> [GribMessage] {
