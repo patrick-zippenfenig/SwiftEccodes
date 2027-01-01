@@ -32,5 +32,13 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install eccodes
 
-      - name: Run unit tests
+      - name: Run unit tests on Linux
+        if: runner.os == 'Linux'
         run: swift test
+
+      - name: Run unit tests on macOS
+        if: runner.os == 'macOS'
+        run: |
+          # SwiftPM drops the pkg-config flags when ecCodes 2.50.1 omits libs_private.
+          prefix=$(brew --prefix eccodes)
+          swift test -Xcc "-I$prefix/include" -Xlinker "-L$prefix/lib" -Xlinker -leccodes
